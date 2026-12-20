@@ -18,6 +18,10 @@ except Exception:
 import sys
 import requests  # Gọi Gemini AI từ backend
 
+# 🌐 Dịch nghĩa dự phòng bằng Gemini — vì Google dịch CHẶN IP máy chủ (Render → 429)
+from dich_ai import dich_hang_loat as _gemini_dich_hang_loat
+from dich_ai import dich_mot_tu as _gemini_dich_mot_tu
+
 
 # 🔋 THƯ VIỆN NẶNG — CHỈ NẠP KHI THỰC SỰ CẦN
 # Vì sao: Render Free chỉ có 0.1 CPU + 512MB RAM. Nếu nạp sẵn cv2/PyMuPDF/OCR/spaCy
@@ -381,6 +385,17 @@ CACHE_NGHIA = {}    # cache kết quả /nghia/{word}
 CACHE_TRA_TU = {}   # cache toàn bộ kết quả /tra-tu
 CACHE_AI = {}       # cache kết quả Gemini theo (từ, mode)
 
+# ⛔ CẦU DAO AN TOÀN (circuit breaker): nhớ "Google/MyMemory đang bị chặn" trong 10 phút.
+# Vì sao: Google dịch chặn IP máy chủ Render, mỗi lần thử vẫn phải chờ hết timeout → tra 1 từ
+# mất tới 10 giây mới trả rỗng. Khi đã biết bị chặn thì đi thẳng sang Gemini cho nhanh.
+THOI_DIEM_GOOGLE_LOI = 0.0
+THOI_DIEM_MYMEMORY_LOI = 0.0
+THOI_GIAN_NGHI = 10 * 60   # 10 phút
+
+
+def _con_dung_duoc(moc_thoi_diem: float) -> bool:
+    return time.time() >= moc_thoi_diem
+
 def dich_mymemory(tu: str) -> str:
     """Dự phòng khi Google dịch lỗi (429/bị chặn/treo mạng): dùng MyMemory — miễn phí, không cần API key.
     CHỈ trả về kết quả KHÔNG rỗng — lần sau vẫn thử Google trước."""
@@ -406,23 +421,44 @@ def dich_mymemory(tu: str) -> str:
 def dich_google(tu: str) -> str:
     """Dịch 1 từ sang tiếng Việt. CHỈ cache kết quả KHÔNG rỗng — nếu mạng lỗi tạm thời thì lần
     tra sau sẽ THỬ LẠI thay vì trả "" mãi mãi (khắc phục lỗi từ A1/A2 bị kẹt "Đang tải nghĩa").
-    Nếu Google lỗi (429/bị chặn/treo) thì tự động chuyển sang MyMemory để nghĩa vẫn hiện ra."""
+
+    Thứ tự nguồn: Google dịch → MyMemory → Gemini.
+    Hai nguồn đầu bị chặn IP máy chủ (Render) thì cầu dao tự ngắt 10 phút và đi thẳng Gemini,
+    nhờ vậy không còn cảnh mỗi từ phải chờ 5-10 giây rồi vẫn trả nghĩa rỗng.
+    """
+    global THOI_DIEM_GOOGLE_LOI, THOI_DIEM_MYMEMORY_LOI
+    if not tu:
+        return ""
     if tu in CACHE_DICH:
         return CACHE_DICH[tu]
     nghia = ""
-    try:
-        r = PHIEN_DICH.get(
-            "https://translate.googleapis.com/translate_a/single",
-            params={"client": "gtx", "sl": "en", "tl": "vi", "dt": "t", "q": tu},
-            timeout=5,
-        )
-        if r.ok and r.json():
-            nghia = "".join(doan[0] for doan in r.json()[0] if doan and doan[0])
-    except Exception:
-        nghia = ""
-    if not nghia:
-        # Google lỗi (429/bị chặn/treo mạng) -> dự phòng MyMemory để nghĩa vẫn hiện ra
+
+    # 1) Google dịch (nhanh + chuẩn nhất khi KHÔNG bị chặn)
+    if _con_dung_duoc(THOI_DIEM_GOOGLE_LOI):
+        try:
+            r = PHIEN_DICH.get(
+                "https://translate.googleapis.com/translate_a/single",
+                params={"client": "gtx", "sl": "en", "tl": "vi", "dt": "t", "q": tu},
+                timeout=5,
+            )
+            if r.ok and r.json():
+                nghia = "".join(doan[0] for doan in r.json()[0] if doan and doan[0])
+            else:
+                THOI_DIEM_GOOGLE_LOI = time.time() + THOI_GIAN_NGHI   # 429/bị chặn → ngắt 10 phút
+        except Exception:
+            THOI_DIEM_GOOGLE_LOI = time.time() + THOI_GIAN_NGHI       # timeout/mạng lỗi → ngắt
+            nghia = ""
+
+    # 2) MyMemory (miễn phí, cũng hay bị chặn từ IP datacenter)
+    if not nghia and _con_dung_duoc(THOI_DIEM_MYMEMORY_LOI):
         nghia = dich_mymemory(tu)
+        if not nghia:
+            THOI_DIEM_MYMEMORY_LOI = time.time() + THOI_GIAN_NGHI
+
+    # 3) Gemini — nguồn CHẠY ĐƯỢC từ máy chủ (đã kiểm chứng trên bản deploy)
+    if not nghia:
+        nghia = _gemini_dich_mot_tu(tu)
+
     if nghia:
         CACHE_DICH[tu] = nghia
     return nghia
@@ -430,7 +466,12 @@ def dich_google(tu: str) -> str:
 def dich_google_hang_loat(cac_tu) -> dict:
     """Dịch SONG SONG + GỘP NHIỀU TỪ vào 1 request Google (nhiều dòng cách nhau \n).
     ~30 từ chỉ mất 1 request (~0.7s) thay vì 30 request — nhanh gấp nhiều lần.
-    Dùng cho /phan-tich-bai-doc và /tu-dien-ho-tro (vá dữ liệu bài cũ)."""
+    Dùng cho /phan-tich-bai-doc và /tu-dien-ho-tro (vá dữ liệu bài cũ).
+
+    Từ nào Google/MyMemory bỏ sót (hay gặp khi máy chủ bị chặn IP) → bù bằng Gemini,
+    nhờ vậy nghĩa KHÔNG BAO GIỜ trống trơn nữa.
+    """
+    global THOI_DIEM_GOOGLE_LOI
     if not cac_tu:
         return {}
     cac_tu = list(dict.fromkeys(cac_tu))  # bỏ trùng, giữ thứ tự
@@ -438,7 +479,10 @@ def dich_google_hang_loat(cac_tu) -> dict:
     cac_me = [cac_tu[i:i + 30] for i in range(0, len(cac_tu), 30)]  # chia mẻ 30 từ / request
 
     def xu_ly_me(me):
+        global THOI_DIEM_GOOGLE_LOI
         ban_dich = {}
+        if not _con_dung_duoc(THOI_DIEM_GOOGLE_LOI):   # cầu dao đang ngắt → khỏi tễn 10s chờ
+            return ban_dich
         try:
             r = PHIEN_DICH.get(
                 "https://translate.googleapis.com/translate_a/single",
@@ -449,25 +493,30 @@ def dich_google_hang_loat(cac_tu) -> dict:
                 for doan in r.json()[0]:
                     if doan and doan[0] and doan[1]:
                         ban_dich[doan[1].strip().lower()] = doan[0].strip()
+            else:
+                THOI_DIEM_GOOGLE_LOI = time.time() + THOI_GIAN_NGHI
         except Exception:
-            pass
+            THOI_DIEM_GOOGLE_LOI = time.time() + THOI_GIAN_NGHI
         return ban_dich
 
     with ThreadPoolExecutor(max_workers=min(4, len(cac_me))) as tram:
         for kq in tram.map(xu_ly_me, cac_me):
             ket_qua.update(kq)
 
-    # Từ nào còn thiếu (Google gộp sót, hoặc Google lỗi 429/bị chặn) -> dự phòng SONG SONG.
-    # dich_google đã có sẵn chế độ dự phòng MyMemory bên trong nên gọi nó là đủ — nghĩa vẫn hiện ra
-    # kể cả khi Google dịch bị chặn hoàn toàn.
+    # 2) Từ còn thiếu → MyMemory từng từ (chỉ khi chưa bị đánh dấu chặn)
     con_thieu = [t for t in cac_tu if not ket_qua.get(t)]
-    if con_thieu:
+    if con_thieu and _con_dung_duoc(THOI_DIEM_MYMEMORY_LOI):
         def dich_1(t):
             return (t, dich_google(t))
         with ThreadPoolExecutor(max_workers=min(8, len(con_thieu))) as tram:
             for t, n in tram.map(dich_1, con_thieu):
                 if n:
                     ket_qua[t] = n
+
+    # 3) Vẫn còn thiếu → GEMINI (nguồn chạy được từ máy chủ). Gộp mẻ ở dich_ai.
+    con_thieu = [t for t in cac_tu if not ket_qua.get(t)]
+    if con_thieu:
+        ket_qua.update(_gemini_dich_hang_loat(con_thieu))
 
     # Đổ vào cache chung — những lần tra 1 từ sau cũng siêu nhanh
     for t, n in ket_qua.items():
@@ -1265,3 +1314,22 @@ try:
         print("ℹ️  Không thấy thư mục public/ — bỏ qua phục vụ giao diện (chạy local dùng Live Server).")
 except Exception as _loi_mount:
     print(f"⚠️ Không mount được giao diện tĩnh: {_loi_mount}")
+
+
+# ============================================================
+# 🔥 HÂM NÓNG spaCy CHẠY NỀN (25 giây sau khi web đã sống)
+# Vì sao: spaCy được nạp "lười" để web khởi động nhanh (Render Free chỉ 0.1 CPU).
+# Nhưng hệ quả là người dùng ĐẦU TIÊN mở bài tiếng Anh phải chờ ~20 giây mới đọc được
+# (đúng cảnh "phải chờ khá lâu"). Hâm nóng ngầm sau khi web đã sống thì web vẫn boot nhanh
+# mà lúc có người dùng thì mô hình đã sẵn sàng.
+# ============================================================
+def _ham_nong_spacy():
+    try:
+        nlp = lay_nlp()
+        nlp("This is a warm up sentence.")   # ép spaCy nạp bảng từ loại + tạo cache
+        print("🔥 spaCy đã sẵn sàng — đọc bài tiếng Anh không còn phải chờ nạp.")
+    except Exception as _loi:
+        print(f"⚠️ Không hâm nóng được spaCy: {_loi}")
+
+
+threading.Timer(25.0, _ham_nong_spacy).start()

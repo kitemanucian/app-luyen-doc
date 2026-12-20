@@ -20,6 +20,9 @@ import requests
 from fastapi import APIRouter, File, UploadFile
 from pydantic import BaseModel
 
+# 🌐 Dịch nghĩa dự phòng bằng Gemini — vì Google dịch CHẶN IP máy chủ (Render → 429)
+from dich_ai import dich_hang_loat as _gemini_dich_hang_loat
+
 
 # 🔋 Thư viện nặng (OCR/ảnh/PDF) nạp sau khi thực sự cần — xem giải thích trong main.py
 class _NapSau:
@@ -242,6 +245,9 @@ def dich_google_cn(tu: str) -> str:
         nghia = (dich_google5_cn([tu]) or [""])[0]   # 🔁 Google đầu dự phòng
     if not nghia:
         nghia = dich_mymemory_cn(tu)                   # 🔁 cuối cùng: MyMemory
+    if not nghia:
+        # 🔁 Cứu cánh: GEMINI — Google/MyMemory đều chặn IP máy chủ thì vẫn phải có nghĩa
+        nghia = _gemini_dich_hang_loat([tu], nguon="zh").get(tu.lower(), "")
     if nghia:
         CACHE_DICH_CN[tu] = nghia
     return nghia
@@ -285,6 +291,12 @@ def dich_google_cn_hang_loat(cac_tu) -> dict:
     with ThreadPoolExecutor(max_workers=min(4, len(cac_me))) as tram:
         for kq in tram.map(xu_ly_me, cac_me):
             ket_qua.update(kq)
+
+    # 🔁 Cứu cánh cuối: GEMINI bù những từ vẫn chưa có nghĩa (Google/MyMemory chặn IP máy chủ)
+    con_thieu = [t for t in cac_tu if not ket_qua.get(t)]
+    if con_thieu:
+        ket_qua.update(_gemini_dich_hang_loat(con_thieu, nguon="zh"))
+
     for t, n in ket_qua.items():
         if n:
             CACHE_DICH_CN[t] = n

@@ -813,12 +813,21 @@
     // — hết cảnh kẹt vĩnh viễn "⏳ Đang tải nghĩa".
     async function fillMeaning(w, lan_thu = 0) {
         try {
-            // Nghĩa 1 từ giờ có thể chạy Google -> MyMemory dự phòng nên cho tới 30s (thay vì 7s cắt ngang giữa chừng)
-            let res = await fetchWithTimeout(`http://127.0.0.1:8000/nghia/${encodeURIComponent(w)}`, {}, 30000);
-            if (!res.ok) { if (lan_thu < 3) setTimeout(() => fillMeaning(w, lan_thu + 1), 3000); return; }
-            let data = await res.json();
-            let meaning = (data.meaning || "").trim();
-            if (!meaning) { if (lan_thu < 3) setTimeout(() => fillMeaning(w, lan_thu + 1), 3000); return; }
+            // Nghĩa do backend tự lo (Google → MyMemory → Gemini), chờ tối đa 25s
+            let res = await fetchWithTimeout(`http://127.0.0.1:8000/nghia/${encodeURIComponent(w)}`, {}, 25000);
+            let meaning = "";
+            if (res.ok) meaning = (((await res.json()).meaning) || "").trim();
+            if (!meaning) {
+                if (lan_thu < 2) { setTimeout(() => fillMeaning(w, lan_thu + 1), 2500); return; }
+                // 🚑 Hết lượt thử: BÁO RÕ ra tooltip/bảng thay vì để "⏳ Đang tải nghĩa" treo vĩnh viễn
+                let thongBao = '— chưa có nghĩa tự động (bấm vào từ rồi 🔄 để thử lại)';
+                if (tooltip.style.display === 'block' && cung_tu(tooltipWord, w)) {
+                    tooltip.innerHTML = tooltipHtml(tooltip.dataset.word || tooltipWord, tooltip.dataset.ipa || "", tooltip.dataset.level || "", thongBao, tooltip.dataset.pos || "");
+                }
+                let oNghia = document.getElementById('info-meaning');
+                if (oNghia && cung_tu(oNghia.innerText, w)) oNghia.innerText = thongBao;
+                return;
+            }
 
             // Cập nhật tooltip nếu vẫn đang hiển thị từ này (khớp cả biến thể: houses ~ house)
             if (tooltip.style.display === 'block' && cung_tu(tooltipWord, w)) {
@@ -885,7 +894,7 @@
             o.innerHTML =
                 `<div><b style="font-size:17px; color:#0f172a;">${tuGoc}</b> ${ipa} ${badge} ${pos}</div>` +
                 `<div style="margin-top:4px; color:${nghia ? '#111827' : '#b45309'};">` +
-                `${nghia || '⚠️ Chưa tra được nghĩa tự động (Google đang giới hạn) — thử lại sau vài giây.'}</div>` +
+                `${nghia || '⚠️ Chưa tra được nghĩa tự động — hãy bấm tra lại sau vài giây.'}</div>` +
                 (d.example ? `<div style="margin-top:4px; color:#475569; font-style:italic;">“${d.example}”</div>` : '') +
                 (nghia ? `<button onclick="luuTuVuaTra()" style="background:#eab308; width:auto; margin-top:8px; padding:5px 14px; font-size:13px;">⭐ Lưu vào Sổ tay</button>` : '');
         } catch (e) {
@@ -1256,7 +1265,7 @@
         let ipaHtml = ipa ? `<span style="font-size:14px; color:#9ca3af; font-weight:normal;">/ ${ipa} /</span>` : "";
         let lvlHtml = level ? `<span style="font-size:12px; background:#374151; padding:2px 6px; border-radius:4px; margin-left: 5px;">${level}</span>` : "";
         let posHtml = pos ? `<span style="font-size:12px; background:#8b5cf6; color:white; padding:2px 6px; border-radius:4px; margin-left:5px;">${pos}</span>` : "";
-        let meanHtml = meaning ? `👉 <b>Nghĩa:</b> ${meaning}` : "";
+        let meanHtml = meaning ? `👉 <b>Nghĩa:</b> ${meaning}` : `<span style="font-size:13px; color:#9ca3af;">⏳ đang tải nghĩa…</span>`;
         return `<div style="font-size:20px; font-weight:bold; color:#fde047;">${word} ${ipaHtml} ${lvlHtml} ${posHtml}</div>
                 <div style="font-size:15px; margin-top:5px;">${meanHtml}</div>`;
     }

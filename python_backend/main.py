@@ -433,6 +433,14 @@ def dich_google(tu: str) -> str:
         return CACHE_DICH[tu]
     nghia = ""
 
+    # 0) TRÊN MÁY CHỦ (Render): Google/MyMemory đều bị chặn IP → thử GEMINI TRƯỚC.
+    #    Trước đây thử Google (chờ 5s) → MyMemory (chờ 6s) mới đến Gemini => mỗi từ mất ~20 giây.
+    if LA_TREN_RENDER:
+        nghia = _gemini_dich_mot_tu(tu)
+        if nghia:
+            CACHE_DICH[tu] = nghia
+            return nghia
+
     # 1) Google dịch (nhanh + chuẩn nhất khi KHÔNG bị chặn)
     if _con_dung_duoc(THOI_DIEM_GOOGLE_LOI):
         try:
@@ -502,6 +510,17 @@ def dich_google_hang_loat(cac_tu) -> dict:
     with ThreadPoolExecutor(max_workers=min(4, len(cac_me))) as tram:
         for kq in tram.map(xu_ly_me, cac_me):
             ket_qua.update(kq)
+
+    # 1.5) TRÊN MÁY CHỦ: Google/MyMemory bị chặn IP → bù bằng GEMINI TRƯỚC cho nhanh
+    # (thay vì mất 10s chờ Google rồi 6s chờ MyMemory).
+    if LA_TREN_RENDER:
+        con_thieu_som = [t for t in cac_tu if not ket_qua.get(t)]
+        if con_thieu_som:
+            ket_qua.update({k: v for k, v in _gemini_dich_hang_loat(con_thieu_som).items() if v})
+        for t, n in ket_qua.items():
+            if n:
+                CACHE_DICH[t] = n
+        return ket_qua
 
     # 2) Từ còn thiếu → MyMemory từng từ (chỉ khi chưa bị đánh dấu chặn)
     con_thieu = [t for t in cac_tu if not ket_qua.get(t)]
@@ -885,6 +904,43 @@ def ai_tra_tu(req: AiTuRequest):
 
     CACHE_AI[khoa_cache] = ket_qua
     return ket_qua
+
+
+# ============================================================
+# 🔎 CHẨN ĐOÁN GEMINI (tạm thời) — đo thời gian + xem Gemini trả gì
+# ============================================================
+class ThuGeminiRequest(BaseModel):
+    words: list[str] = []
+    che_do: str = "thuong"   # "thuong" | "tat_suy_nghi" | "ngan"
+
+
+@app.post("/debug-gemini")
+def debug_gemini(req: ThuGeminiRequest):
+    ds_tu = json.dumps(req.words, ensure_ascii=False)
+    prompt = (
+        "Bạn là từ điển Anh–Việt. Dịch nghĩa của từng từ tiếng Anh sau sang tiếng Việt, "
+        "mỗi nghĩa NGẮN GỌN (2-6 chữ).\n"
+        "Trả về ĐÚNG 1 cục JSON duy nhất, không markdown, dạng {\"từ\": \"nghĩa\"}.\n"
+        f"Các từ: {ds_tu}"
+    )
+    than = {"contents": [{"parts": [{"text": prompt}]}]}
+    if req.che_do == "tat_suy_nghi":
+        than["generationConfig"] = {"thinkingConfig": {"thinkingBudget": 0}}
+    elif req.che_do == "ngan":
+        than["generationConfig"] = {"maxOutputTokens": 400, "temperature": 0}
+    t0 = time.time()
+    try:
+        r = requests.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}",
+            json=than, timeout=25,
+        )
+        giay = round(time.time() - t0, 2)
+        if not r.ok:
+            return {"giay": giay, "http": r.status_code, "loi": r.text[:300]}
+        van_ban = trich_van_ban(r.json())
+        return {"giay": giay, "http": r.status_code, "do_dai": len(van_ban), "text": van_ban[:600]}
+    except Exception as e:
+        return {"giay": round(time.time() - t0, 2), "loi": str(e)}
 
 # 6.6 TRẠM HỌ TỪ (WORD FAMILY) — 100% OFFLINE, CHỈ TRA TỪ FILE TĨNH (KHÔNG CẦN MẠNG/GEMINI)
 @app.get("/word-family/{word}")

@@ -20,6 +20,7 @@ Cách dùng:
 import json
 import os
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import requests
@@ -29,6 +30,12 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.6-flash")
 URL_GEMINI = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
 
+# Danh sách model để thử lần lượt: model chính hay báo 503 "high demand" (quá tải)
+# hoặc bị 404 (gói tài khoản không còn dùng model đó) → tự nhảy sang model kế tiếp.
+DANH_SACH_MODEL = [m.strip() for m in os.environ.get(
+    "GEMINI_MODELS", f"{GEMINI_MODEL},gemini-flash-latest,gemini-2.5-flash"
+).split(",") if m.strip()]
+
 # Bộ nhớ đệm: (nguồn, từ) -> nghĩa. CHỈ lưu kết quả KHÁC RỖNG (lỗi mạng thì lần sau thử lại).
 _CACHE = {}
 _SO_TU_MOI_ME = 40          # Anh: 40 từ / 1 request
@@ -36,22 +43,51 @@ _SO_TU_MOI_ME_ZH = 25       # Trung: 25 từ / 1 request (chữ Hán tốn token
 
 
 def _goi_gemini(prompt: str, timeout: int = 20) -> str:
-    """Gọi Gemini, trả về phần chữ. Lỗi gì cũng trả "" (không bao giờ ném lỗi ra ngoài)."""
+    """Gọi Gemini, trả về phần chữ. Lỗi gì cũng trả "" (không bao giờ ném lỗi ra ngoài).
+
+    Vì sao phải thử nhiều lần + nhiều model:
+      - gemini-3.6-flash hay trả 503 "This model is currently experiencing high demand"
+        (hoặc mất ~10 giây mới trả 503) → trước đây bỏ luôn và trả nghĩa RỖNG.
+      - Nay thử lần lượt các model trong DANH_SACH_MODEL, mỗi model tối đa 2 lượt,
+        nhưng KHÔNG vượt quá tổng thời gian `timeout` giây (để web không bị treo).
+    """
     if not GEMINI_API_KEY:
         return ""
-    try:
-        r = requests.post(
-            URL_GEMINI.format(model=GEMINI_MODEL, key=GEMINI_API_KEY),
-            json={"contents": [{"parts": [{"text": prompt}]}]},
-            timeout=timeout,
-        )
-        r.raise_for_status()
-        for p in r.json()["candidates"][0]["content"]["parts"]:
-            # Model 3.x có thể chèn part "thought" (không có khóa "text") trước nội dung
-            if p.get("text"):
-                return p["text"]
-    except Exception:
-        return ""
+    het_gio = time.time() + timeout
+    for lan in range(2):
+        co_loi_tam = False   # 503/429/timeout → đáng thử lại; 404/400 → model sai, bỏ luôn
+        for model in DANH_SACH_MODEL:
+            con_lai = het_gio - time.time()
+            if con_lai < 2.5:
+                break
+            try:
+                r = requests.post(
+                    URL_GEMINI.format(model=model, key=GEMINI_API_KEY),
+                    json={"contents": [{"parts": [{"text": prompt}]}]},
+                    timeout=min(con_lai, 15),
+                )
+            except Exception:
+                co_loi_tam = True
+                continue
+            if r.status_code != 200:
+                # 400/403/404 = model không dùng được với tài khoản này → thử model kế tiếp
+                # 429/500/502/503/504 = quá tải tạm thời → đánh dấu để thử lại
+                if r.status_code in (429, 500, 502, 503, 504):
+                    co_loi_tam = True
+                continue
+            try:
+                for p in r.json()["candidates"][0]["content"]["parts"]:
+                    # Model 3.x có thể chèn part "thought" (không có khóa "text") trước nội dung
+                    if p.get("text"):
+                        return p["text"]
+            except Exception:
+                co_loi_tam = True
+                continue
+        if not co_loi_tam:
+            break
+        if het_gio - time.time() < 3:
+            break
+        time.sleep(1.0)
     return ""
 
 

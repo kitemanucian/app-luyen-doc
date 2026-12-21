@@ -21,6 +21,7 @@ import requests  # Gọi Gemini AI từ backend
 # 🌐 Dịch nghĩa dự phòng bằng Gemini — vì Google dịch CHẶN IP máy chủ (Render → 429)
 from dich_ai import dich_hang_loat as _gemini_dich_hang_loat
 from dich_ai import dich_mot_tu as _gemini_dich_mot_tu
+from dich_ai import _goi_gemini as _goi_gemini_text
 
 
 # 🔋 THƯ VIỆN NẶNG — CHỈ NẠP KHI THỰC SỰ CẦN
@@ -884,13 +885,10 @@ def ai_tra_tu(req: AiTuRequest):
     prompt = f'Tra từ tiếng Anh: "{tu}". Trả về ĐÚNG 1 cục JSON duy nhất, không giải thích, không dùng markdown: {yeu_cau}'
 
     try:
-        res = requests.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}",
-            json={"contents": [{"parts": [{"text": prompt}]}]},
-            timeout=7  # Chỉ chờ tối đa 7 giây — không bao giờ treo 30 giây như trước
-        )
-        res.raise_for_status()
-        van_ban = trich_van_ban(res.json())
+        # Dùng chung bộ gọi Gemini có TỰ THỬ LẠI + ĐỔI MODEL khi gặp 503 "high demand"
+        van_ban = _goi_gemini_text(prompt, timeout=14)
+        if not van_ban:
+            raise RuntimeError("Gemini đang quá tải (503) — thử lại sau ít giây")
         van_ban = re.sub(r"```json|```", "", van_ban).strip()
         du_lieu = json.loads(van_ban)
         ket_qua = {
@@ -912,6 +910,7 @@ def ai_tra_tu(req: AiTuRequest):
 class ThuGeminiRequest(BaseModel):
     words: list[str] = []
     che_do: str = "thuong"   # "thuong" | "tat_suy_nghi" | "ngan"
+    model: str = ""          # để trống = GEMINI_MODEL
 
 
 @app.post("/debug-gemini")
@@ -931,7 +930,7 @@ def debug_gemini(req: ThuGeminiRequest):
     t0 = time.time()
     try:
         r = requests.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}",
+            f"https://generativelanguage.googleapis.com/v1beta/models/{req.model or GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}",
             json=than, timeout=25,
         )
         giay = round(time.time() - t0, 2)

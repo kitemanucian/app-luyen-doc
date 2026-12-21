@@ -32,9 +32,15 @@ URL_GEMINI = "https://generativelanguage.googleapis.com/v1beta/models/{model}:ge
 
 # Danh sách model để thử lần lượt: model chính hay báo 503 "high demand" (quá tải)
 # hoặc bị 404 (gói tài khoản không còn dùng model đó) → tự nhảy sang model kế tiếp.
+# ĐO THỰC TẾ trên Render (20/12): gemini-3.5-flash-lite ~2.5 giây (nhanh nhất, chất lượng tốt),
+# gemini-3.6-flash ~19 giây (chậm vì phải "suy nghĩ"), gemini-flash-latest hay 503,
+# gemini-2.5-flash đã bị Google khai tử (404). Vậy đặt lite lên đầu.
 DANH_SACH_MODEL = [m.strip() for m in os.environ.get(
-    "GEMINI_MODELS", f"{GEMINI_MODEL},gemini-flash-latest,gemini-2.5-flash"
+    "GEMINI_MODELS", "gemini-3.5-flash-lite,gemini-3.6-flash,gemini-flash-latest"
 ).split(",") if m.strip()]
+
+# Nhớ model vừa chạy được để lần sau khỏi mất thời gian thử model đang quá tải
+_MODEL_TOT = []
 
 # Bộ nhớ đệm: (nguồn, từ) -> nghĩa. CHỈ lưu kết quả KHÁC RỖNG (lỗi mạng thì lần sau thử lại).
 _CACHE = {}
@@ -54,9 +60,10 @@ def _goi_gemini(prompt: str, timeout: int = 20) -> str:
     if not GEMINI_API_KEY:
         return ""
     het_gio = time.time() + timeout
+    thu_tu = _MODEL_TOT + [m for m in DANH_SACH_MODEL if m not in _MODEL_TOT]
     for lan in range(2):
         co_loi_tam = False   # 503/429/timeout → đáng thử lại; 404/400 → model sai, bỏ luôn
-        for model in DANH_SACH_MODEL:
+        for model in thu_tu:
             con_lai = het_gio - time.time()
             if con_lai < 2.5:
                 break
@@ -64,7 +71,7 @@ def _goi_gemini(prompt: str, timeout: int = 20) -> str:
                 r = requests.post(
                     URL_GEMINI.format(model=model, key=GEMINI_API_KEY),
                     json={"contents": [{"parts": [{"text": prompt}]}]},
-                    timeout=min(con_lai, 15),
+                    timeout=con_lai,
                 )
             except Exception:
                 co_loi_tam = True
@@ -79,6 +86,9 @@ def _goi_gemini(prompt: str, timeout: int = 20) -> str:
                 for p in r.json()["candidates"][0]["content"]["parts"]:
                     # Model 3.x có thể chèn part "thought" (không có khóa "text") trước nội dung
                     if p.get("text"):
+                        if model != (_MODEL_TOT[0] if _MODEL_TOT else None):
+                            _MODEL_TOT.insert(0, model)   # lần sau thử model này trước
+                            del _MODEL_TOT[1:]
                         return p["text"]
             except Exception:
                 co_loi_tam = True

@@ -915,6 +915,9 @@ class ThuGeminiRequest(BaseModel):
 
 @app.post("/debug-gemini")
 def debug_gemini(req: ThuGeminiRequest):
+    # Chỉ bật khi đặt biến môi trường CHO_PHEP_CHAN_DOAN=1 (tránh bị người lạ lợi dụng đốt quota)
+    if os.environ.get("CHO_PHEP_CHAN_DOAN") != "1":
+        return JSONResponse({"loi": "đã tắt"}, status_code=404)
     ds_tu = json.dumps(req.words, ensure_ascii=False)
     prompt = (
         "Bạn là từ điển Anh–Việt. Dịch nghĩa của từng từ tiếng Anh sau sang tiếng Việt, "
